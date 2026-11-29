@@ -18,9 +18,9 @@ class UFMSequenceExtractor(AbstractSequenceFeatureExtractor):
     is paired with the same-index view of frame 1 and passed through
     ``info_sharing``. Both frames must contain the same number of views.
 
-    Each view's map is the four tensors one info-sharing pass feeds to the DPT
-    head, concatenated on the channel axis: the encoder feature, the two
-    intermediate maps, and the final map.
+    Each view's map concatenates every returned encoder layer, then the two
+    intermediate info-sharing maps and the final map. Info sharing still reads
+    only the last encoder layer; that layer plus those three maps is the DPT list.
     """
 
     require_preload = True
@@ -36,7 +36,9 @@ class UFMSequenceExtractor(AbstractSequenceFeatureExtractor):
         self.info_sharing.eval()
         self.patch_size = encoder.patch_size
         self.resolutions = encoder.resolutions
-        self._feature_dim = int(encoder.feature_dim) + 3 * int(info_sharing.dim)
+        indices = encoder.encoder.indices
+        encoder_layers = len(indices) if not isinstance(indices, int) else indices
+        self._feature_dim = int(encoder.feature_dim) * encoder_layers + 3 * int(info_sharing.dim)
 
     @property
     def feature_dim(self) -> int:
@@ -52,9 +54,9 @@ class UFMSequenceExtractor(AbstractSequenceFeatureExtractor):
     def encode_image_pairs(self, image0: torch.Tensor, image1: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode both images in one batch, then one info-sharing pass.
 
-        Same order as ``UniFlowMatch.forward``: ``_encode_image_pairs`` concatenates
-        the pair, and the DPT list is the encoder map, two intermediate maps, and
-        the final map. Channels are concatenated and the batch dimension is removed.
+        Same order as ``UniFlowMatch.forward``: every returned encoder layer is
+        kept, and info sharing reads the last one. Channels are concatenated and
+        the batch dimension is removed.
         """
         prepared0 = self.encoder.prepare(image0)
         prepared1 = self.encoder.prepare(image1)
@@ -70,19 +72,19 @@ class UFMSequenceExtractor(AbstractSequenceFeatureExtractor):
                 image=prepared,
                 data_norm_type=self.encoder.encoder.data_norm_type,
             ))
-            feat0, feat1 = layers[-1].features.chunk(2, dim=0)
-            final, intermediate = self.info_sharing(MultiViewTransformerInput(features=[feat0, feat1]))
+            encoded = [layer.features.chunk(2, dim=0) for layer in layers]
+            final, intermediate = self.info_sharing(MultiViewTransformerInput(features=[encoded[-1][0], encoded[-1][1]]))
 
-        def pack(view: int, encoded: torch.Tensor) -> torch.Tensor:
+        def pack(view: int) -> torch.Tensor:
             maps = (
-                encoded,
+                *[pair[view] for pair in encoded],
                 intermediate[0].features[view],
                 intermediate[1].features[view],
                 final.features[view],
             )
             return torch.cat([item[0].float() for item in maps], dim=0).contiguous()
 
-        return pack(0, feat0), pack(1, feat1)
+        return pack(0), pack(1)
 
     @torch.no_grad()
     def extract_sequence_all(self, sequences: Iterable[Iterable[torch.Tensor]]) -> Iterator[Iterator[torch.Tensor]]:
