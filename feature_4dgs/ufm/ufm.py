@@ -7,6 +7,7 @@ from feature_3dgs.uniception import VARIANTS, UniCeptionFeatureExtractor, UniCep
 from feature_4dgs.extractor import AbstractSequenceFeatureExtractor
 from feature_4dgs.registry import register_extractor_decoder
 
+from .cls import UFMCLSSequenceExtractor
 from .extractor import UFMSequenceExtractor
 
 
@@ -31,7 +32,13 @@ def build_factory(variant: str):
     def factory(encoded_dim: int, **configs) -> Tuple[AbstractSequenceFeatureExtractor, AbstractTrainableDecoder]:
         del configs
         encoder = UniCeptionFeatureExtractor(variant)
-        extractor = UFMSequenceExtractor(encoder, load_uniflowmatch(variant).info_sharing)
+        loaded = load_uniflowmatch(variant)
+        if isinstance(loaded, UniFlowMatchClassificationRefinement):
+            extractor = UFMCLSSequenceExtractor(encoder, loaded)
+        elif isinstance(loaded, UniFlowMatchConfidence):
+            extractor = UFMSequenceExtractor(encoder, loaded.info_sharing)
+        else:
+            raise ValueError(f"Unsupported UniFlowMatch model: {type(loaded)}")
         decoder = UniCeptionLinearAvgDecoder(
             in_channels=encoded_dim,
             out_channels=extractor.feature_dim,
