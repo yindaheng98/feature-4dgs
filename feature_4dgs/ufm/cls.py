@@ -11,15 +11,15 @@ from .extractor import UFMSequenceExtractor
 
 
 class UFMCLSSequenceExtractor(UFMSequenceExtractor):
-    """Released UFM classification features for exactly two frames.
+    """Info-sharing features with the released classification map appended.
 
     Encoder and info sharing stay with :class:`UFMSequenceExtractor`. Each
     view then follows ``UniFlowMatchClassificationRefinement.forward``: the
     first returned encoder layer is concatenated with the final info-sharing
     map, ``classification_head`` pixel-shuffles that to the canvas, and the
     U-Net features of the same prepared RGB are fused with ``conv1``, ReLU,
-    and ``conv2``. The result is the dense map stored as
-    ``feature_map_0`` / ``feature_map_1``.
+    and ``conv2``. That dense map is ``pixel_unshuffle``d back onto the token
+    grid and concatenated after the parent channels.
     """
 
     def __init__(self, encoder: UniCeptionExtractor, model: UniFlowMatchClassificationRefinement) -> None:
@@ -37,13 +37,11 @@ class UFMCLSSequenceExtractor(UFMSequenceExtractor):
         self.unet_feature.eval()
         self.conv1.eval()
         self.conv2.eval()
-        # The head restores one vector per canvas pixel, so the map is dense.
-        self.patch_size = 1
-        self._feature_dim = int(self.conv2.out_channels)
+        self._feature_dim += int(self.conv2.out_channels) * self.patch_size * self.patch_size
 
     @torch.no_grad()
     def encode_image_pairs(self, image0: torch.Tensor, image1: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the fused classification map for each image, without a batch axis."""
+        """Return parent tokens with the unshuffled classification map appended."""
         shared0, shared1 = super().encode_image_pairs(image0, image1)
         encoder_dim = int(self.encoder.feature_dim)
         info_dim = int(self.info_sharing.dim)
@@ -71,9 +69,11 @@ class UFMCLSSequenceExtractor(UFMSequenceExtractor):
             classification_features = self.conv2(F.relu(self.conv1(
                 torch.cat((classification_features, unet_features.float()), dim=1),
             )))
-        source = classification_features[0].float().contiguous()
-        target = classification_features[1].float().contiguous()
-        return source, target
+        classification_tokens = F.pixel_unshuffle(classification_features.float(), self.patch_size)
+        return (
+            torch.cat((shared0, classification_tokens[0]), dim=0).contiguous(),
+            torch.cat((shared1, classification_tokens[1]), dim=0).contiguous(),
+        )
 
     def to(self, device) -> "UFMCLSSequenceExtractor":
         super().to(device)
